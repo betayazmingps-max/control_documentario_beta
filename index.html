@@ -963,6 +963,8 @@ td.mono{font-family:var(--mono);font-size:11.5px;color:#555;}
         <div style="margin-top:16px;display:flex;gap:8px;">
           <button class="btn btn-primary" onclick="leerReporte()">🔍 Analizar</button>
           <button class="btn btn-secondary" onclick="limpiarReporte()">🗑 Limpiar</button>
+          <button class="btn btn-primary" id="btn-api-masiva" onclick="actualizarDocsDesdeApis()">🔄 Actualizar documentos (APIs)</button>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text2)"><input type="checkbox" id="api-solo-pend"> Solo vencidos, por vencer o sin fecha</label>
           <button class="btn btn-secondary" id="btn-rep-export" onclick="exportarReporteCsv()" style="display:none">⬇ Exportar CSV</button>
           <button class="btn btn-primary" id="btn-guardar-reporte" onclick="guardarReporteEnSheets()" style="display:none;background:var(--green);border-color:var(--green)">💾 Guardar reporte del día</button>
         </div>
@@ -970,6 +972,15 @@ td.mono{font-family:var(--mono);font-size:11.5px;color:#555;}
       <div style="margin-top:12px;background:var(--bg3);border:1px solid var(--border);border-radius:var(--radius-sm);padding:9px 13px;font-size:11px;color:var(--text2);line-height:1.8;">
         Columnas esperadas: <code style="font-family:var(--mono);color:var(--accent2);">PLACA · CONDUCTOR · PROVEEDOR · RUTA</code> — opcionales: <code style="font-family:var(--mono);color:var(--text3);">CENTRO · TURNO · DNI</code>
       </div>
+    </div>
+
+    <div id="api-progreso" style="display:none;margin-bottom:14px;background:var(--bg3);border:1px solid var(--border);border-radius:var(--radius-sm);padding:11px 13px;font-size:12px;color:var(--text2)">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+        <span id="api-progreso-txt"></span>
+        <button class="btn btn-secondary" id="api-detener" onclick="detenerActualizacionApis()">Detener</button>
+      </div>
+      <progress id="api-progreso-bar" style="width:100%;margin-top:6px"></progress>
+      <div id="api-log" style="margin-top:6px"></div>
     </div>
 
     <div id="rep-kpi-row" style="display:none;margin-bottom:14px;">
@@ -8096,6 +8107,172 @@ if(GS_URL){
   renderConductores();
   renderUnidades();
   renderProveedores();
+}
+</script>
+<script>
+// ═══════════════════════════════════════════════
+// 🔄 ACTUALIZACIÓN MASIVA DESDE APIs (placas y DNIs del reporte diario)
+// SOAT + Rev. Técnica por placa, Licencia por DNI. Nunca toca los checks/links de documentos.
+// ═══════════════════════════════════════════════
+let API_MASIVA = { corriendo:false, detener:false };
+
+function detenerActualizacionApis(){ API_MASIVA.detener = true; }
+
+async function actualizarDocsDesdeApis(){
+  if(API_MASIVA.corriendo) return;
+  if(!REP_ROWS.length){ showToast('Primero carga y analiza el reporte diario','err'); return; }
+
+  const soloPend = document.getElementById('api-solo-pend').checked;
+  // Pendiente = sin fecha, fecha ilegible, vencida o por vencer (30 días)
+  const pendiente = f => { const d = calcDiasDesde(f); return d===null || d<=30; };
+
+  const unidades = new Map(), conductores = new Map(), sinDni = new Set();
+  REP_ROWS.forEach(r=>{
+    const placa = normPlaca(r.placa);
+    if(/^[A-Z0-9]{6,7}$/.test(placa) && !unidades.has(placa)){
+      const u = buscarPorPlaca(r.placa);
+      if(u) unidades.set(placa, u);
+    }
+    if(!r.condBD) return;
+    const dni = String(r.condBD.dni||'').replace(/\.0+$/,'').replace(/\D/g,'');
+    if(!dni || dni.length<7 || dni.length>8){ sinDni.add(r.condBD.conductor||r.conductor); return; }
+    const clave = dni.padStart(8,'0');   // Sheets suele borrar el 0 inicial
+    if(conductores.has(clave)) return;
+    const nom = normNombreCond(r.condBD.conductor);
+    const c = CONDUCTORES.find(x=>normDni(x.dni)===normDni(dni) && normNombreCond(x.conductor)===nom)
+           || CONDUCTORES.find(x=>normDni(x.dni)===normDni(dni));
+    if(c) conductores.set(clave, c);
+  });
+
+  const tareas = [];
+  unidades.forEach((u,placa)=>{
+    if(!soloPend || pendiente(u.fechaSoat)) tareas.push({tipo:'SOAT', id:placa, reg:u});
+    const sinRtv = esMotoTipo(u.tipo) || u.tieneRtv==='NO APLICA' || u.tieneRtv==='AÚN NO LE TOCA';
+    if(!sinRtv && (!soloPend || pendiente(u.fechaRtv))) tareas.push({tipo:'RTV', id:placa, reg:u});
+  });
+  conductores.forEach((c,dni)=>{
+    if(!soloPend || pendiente(c.fechaLic)) tareas.push({tipo:'LICENCIA', id:dni, reg:c});
+  });
+
+  if(!tareas.length){ showToast('No hay nada pendiente por consultar','ok'); return; }
+  const n = t => tareas.filter(x=>x.tipo===t).length;
+  if(!confirm(`Se harán ${tareas.length} consultas (consumen créditos de las APIs):\n\n• SOAT: ${n('SOAT')}\n• Revisión Técnica: ${n('RTV')}\n• Licencias: ${n('LICENCIA')}\n• Conductores sin DNI (no se consultan): ${sinDni.size}\n\n¿Continuar?`)) return;
+
+  API_MASIVA = { corriendo:true, detener:false };
+  const btn = document.getElementById('btn-api-masiva');
+  const caja = document.getElementById('api-progreso');
+  const txt = document.getElementById('api-progreso-txt');
+  const barra = document.getElementById('api-progreso-bar');
+  const btnStop = document.getElementById('api-detener');
+  const log = document.getElementById('api-log');
+  btn.disabled = true; caja.style.display='block'; btnStop.style.display=''; log.innerHTML=''; barra.max = tareas.length; barra.value = 0;
+
+  const cambiadas = new Set(), cambiados = new Set(), avisos = [];
+  let hechas=0, actualizadas=0, iguales=0, erroresSeguidos=0, motivoCorte='';
+
+  // Aplica cambios al registro maestro y a la copia que usa la tabla del reporte
+  function aplicar(t, cambios){
+    Object.assign(t.reg, cambios);
+    REP_ROWS.forEach(r=>{
+      if(t.tipo==='LICENCIA'){
+        if(r.condBD && normDni(r.condBD.dni)===normDni(t.reg.dni)) Object.assign(r.condBD, cambios);
+      } else if(r.unidBD && normPlaca(r.placa)===t.id) Object.assign(r.unidBD, cambios);
+    });
+  }
+
+  async function ejecutar(t){
+    const path = t.tipo==='SOAT' ? 'consulta_soat' : t.tipo==='RTV' ? 'consulta_citv_json' : 'consulta_licencia';
+    const d = await workerFetch(path, t.tipo==='LICENCIA' ? {dni:t.id} : {placa:t.id});
+    if(d._error || d.ok===false || d.success===false){
+      const msg = d._error || d.error || d.message || 'sin información';
+      avisos.push(`${t.tipo} ${t.id}: ${msg}`);
+      erroresSeguidos++;
+      if(d.http===402 || /402|cr[eé]dito|saldo/i.test(msg)) motivoCorte = 'Créditos agotados o servicio no incluido en el plan';
+      else if(erroresSeguidos>=15) motivoCorte = '15 errores seguidos, revisa el Worker o las APIs';
+      return;
+    }
+    erroresSeguidos = 0;
+
+    let campoFecha, campoDias, campoEstado, fecha, extra = {};
+    if(t.tipo==='SOAT'){
+      [campoFecha,campoDias,campoEstado] = ['fechaSoat','diasSoat','estadoSoat'];
+      fecha = normFechaISO(cdPick(d,'fecha_fin','vigencia_hasta'));
+      const cia = cdPick(d,'nombre_compania','compania','aseguradora');
+      if(cia) extra.aseguradora = String(cia).toUpperCase();
+    } else if(t.tipo==='RTV'){
+      [campoFecha,campoDias,campoEstado] = ['fechaRtv','diasRtv','estadoRtv'];
+      const items = Array.isArray(d.data) ? d.data : (d.data ? [d.data] : []);
+      const ult = items.find(x=>x.orden==='ULTIMO') || items[0];
+      fecha = ult ? normFechaISO(ult.vigente_hasta) : '';
+    } else {
+      [campoFecha,campoDias,campoEstado] = ['fechaLic','diasLic','estadoLic'];
+      fecha = normFechaISO(cdPick(d,'vigente_hasta','fecha_vencimiento','vigencia_hasta'));
+      const num = cdPick(d,'num_licencia','numero_licencia','nro_licencia');
+      const cat = cdPick(d,'clase_categoria','categoria');
+      if(num) extra.numLic = String(num);
+      if(cat) extra.catLic = String(cat);
+    }
+
+    const dias = calcDiasDesde(fecha);
+    if(!fecha || dias===null){ avisos.push(`${t.tipo} ${t.id}: la API no devolvió fecha de vencimiento`); return; }
+
+    // Si lo registrado es más nuevo que lo que dice la API, se respeta lo registrado
+    const actual = normFechaISO(t.reg[campoFecha]);
+    if(actual && actual > fecha){ avisos.push(`${t.tipo} ${t.id}: se conservó ${actual} (la API muestra ${fecha}, más antigua)`); return; }
+
+    const cambios = {...extra, [campoFecha]:fecha, [campoDias]:String(dias), [campoEstado]:estadoDesde(dias)};
+    const huboCambio = actual!==fecha || Object.keys(extra).some(k=>String(t.reg[k]||'').toUpperCase()!==extra[k].toUpperCase());
+    aplicar(t, cambios);
+    if(huboCambio){ actualizadas++; (t.tipo==='LICENCIA' ? cambiados : cambiadas).add(t.reg); }
+    else iguales++;
+  }
+
+  try{
+    let i = 0;
+    const trabajador = async ()=>{
+      while(i<tareas.length && !API_MASIVA.detener && !motivoCorte){
+        const t = tareas[i++];
+        try{ await ejecutar(t); }
+        catch(e){ avisos.push(`${t.tipo} ${t.id}: ${e.message}`); }
+        barra.value = ++hechas;
+        txt.textContent = `Consultando ${hechas} de ${tareas.length} · ${actualizadas} actualizadas`;
+      }
+    };
+    await Promise.all([trabajador(), trabajador(), trabajador()]);   // 3 en paralelo
+
+    REP_ROWS.forEach(r=>{ if(r.unidBD||r.condBD) r.estado = estadoGlobal(r.unidBD, r.condBD); });
+    renderReporte(); renderUnidades(); renderConductores();
+
+    // Guardado en Sheets: solo registros con cambios y solo columnas de datos
+    btnStop.style.display='none';
+    let fallos = 0;
+    const porGuardar = [
+      ...[...cambiadas].map(u=>()=>guardarFilaOrdenadaSoloDatos('UNIDADES', u, COLORDER_UNID, 0, DOC_FIELDS_UNID)),
+      ...[...cambiados].map(c=>()=>guardarFilaOrdenadaSoloDatos('CONDUCTORES', c, COLORDER_COND, 0, DOC_FIELDS_COND, COLORDER_COND.indexOf('conductor'))),
+    ];
+    for(let k=0;k<porGuardar.length;k++){
+      txt.textContent = `Guardando en Sheets ${k+1} de ${porGuardar.length}...`;
+      if(!await porGuardar[k]()) fallos++;
+    }
+
+    const corte = motivoCorte || (API_MASIVA.detener ? 'Detenido por ti' : '');
+    txt.textContent = `${corte?'⚠ '+corte+'. ':'✓ Listo. '}${hechas} de ${tareas.length} consultas · ${actualizadas} actualizadas · ${iguales} sin cambios · ${avisos.length} observaciones${fallos?` · ${fallos} no se guardaron en Sheets`:''}`;
+
+    if(sinDni.size) avisos.push('Sin DNI válido: '+[...sinDni].join(', '));
+    if(avisos.length){
+      const det = document.createElement('details');
+      det.innerHTML = `<summary style="cursor:pointer">Ver observaciones (${avisos.length})</summary>`;
+      const lista = document.createElement('div');
+      lista.style.cssText = 'max-height:220px;overflow:auto;white-space:pre-line;margin-top:6px';
+      lista.textContent = avisos.join('\n');
+      det.appendChild(lista); log.appendChild(det);
+    }
+  } catch(e){
+    console.error(e);
+    txt.textContent = '⚠ Error en la actualización: '+e.message;
+  } finally {
+    API_MASIVA.corriendo = false; btn.disabled = false; btnStop.style.display='none';
+  }
 }
 </script>
 </body>
