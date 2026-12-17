@@ -8195,7 +8195,13 @@ async function actualizarDocsDesdeApis(){
   function anotar(t, res, fecha, campo){
     const nombre = t.tipo==='LICENCIA' ? t.reg.conductor : '';
     const fila = {tipo:t.tipo, id:t.id, nombre, res, antes:t.antes||'', fecha:fecha||'', campo, hoja:'—'};
-    filas.push(fila); return fila;
+    filas.push(fila);
+    // Lista en vivo: lo más reciente arriba
+    const l = document.createElement('div');
+    l.style.cssText='font-size:11.5px;padding:2px 0;border-bottom:1px solid var(--border)';
+    l.textContent = `${res==='Actualizado'?'✅':res==='Sin cambios'?'➖':res.startsWith('Error')?'❌':'⚠'} ${t.tipo} ${t.id}${nombre?' ('+nombre+')':''} → ${res}${fecha?' · vence '+fecha:''}`;
+    if(log.firstChild) log.insertBefore(l, log.firstChild); else log.appendChild(l);
+    return fila;
   }
 
   async function ejecutar(t){
