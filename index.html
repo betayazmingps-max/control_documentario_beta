@@ -8201,11 +8201,23 @@ async function actualizarDocsDesdeApis(){
   async function ejecutar(t){
     t.antes = normFechaISO(t.reg[t.tipo==='SOAT'?'fechaSoat':t.tipo==='RTV'?'fechaRtv':'fechaLic']) || '';
     const path = t.tipo==='SOAT' ? 'consulta_soat' : t.tipo==='RTV' ? 'consulta_citv_json' : 'consulta_licencia';
-    const d = await workerFetch(path, t.tipo==='LICENCIA' ? {dni:t.id} : {placa:t.id});
+    const espera = ms=>new Promise(r=>setTimeout(r,ms));
+    const limitado = d=>/429|too many|demasiad/i.test(String(d._error||d.error||d.message||''));
+    let d;
+    for(let intento=1; intento<=4; intento++){
+      d = await workerFetch(path, t.tipo==='LICENCIA' ? {dni:t.id} : {placa:t.id});
+      if(!limitado(d) || API_MASIVA.detener || intento===4) break;
+      for(let seg=25*intento; seg>0 && !API_MASIVA.detener; seg--){   // el MTC pidió esperar: 25, 50, 75 s
+        txt.textContent = `El MTC pidió ir más despacio. Reintentando ${t.tipo} ${t.id} en ${seg} s (intento ${intento} de 4)...`;
+        await espera(1000);
+      }
+    }
+    await espera(900);   // pausa entre consultas para no saturar al MTC
     if(d._error || d.ok===false || d.success===false){
       const msg = d._error || d.error || d.message || 'sin información';
       anotar(t, 'Error: '+msg);
-      if(/token|unauthor|forbidden|401|402|403|cr[eé]dito|saldo|l[ií]mite|429/i.test(msg)) motivoCorte = 'Problema con el token o los créditos: '+msg;
+      if(limitado(d)){ /* ya se reintentó 4 veces: se anota el error y se sigue */ }
+      else if(/token|unauthor|forbidden|401|402|403|cr[eé]dito|saldo/i.test(msg)) motivoCorte = 'Problema con el token o los créditos: '+msg;
       else if(/no (se )?(encontr|existe|hay)|not found|404|sin (informaci|registro|dato)/i.test(msg)) erroresSeguidos = 0;   // dato que la API no tiene: no es falla del servicio
       else if(++erroresSeguidos>=15) motivoCorte = '15 fallas seguidas del servicio, revisa el Worker o las APIs';
       return;
@@ -8265,7 +8277,7 @@ async function actualizarDocsDesdeApis(){
         txt.textContent = `Consultando ${hechas} de ${tareas.length} · ${actualizadas} actualizadas`;
       }
     };
-    await Promise.all([trabajador(), trabajador(), trabajador()]);   // 3 en paralelo
+    await trabajador();   // de a una consulta, para no saturar al MTC
 
     REP_ROWS.forEach(r=>{ if(r.unidBD||r.condBD) r.estado = estadoGlobal(r.unidBD, r.condBD); });
     renderReporte(); renderUnidades(); renderConductores();
