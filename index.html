@@ -8208,13 +8208,13 @@ async function actualizarDocsDesdeApis(){
     t.antes = normFechaISO(t.reg[t.tipo==='SOAT'?'fechaSoat':t.tipo==='RTV'?'fechaRtv':'fechaLic']) || '';
     const path = t.tipo==='SOAT' ? 'consulta_soat' : t.tipo==='RTV' ? 'consulta_citv_json' : 'consulta_licencia';
     const espera = ms=>new Promise(r=>setTimeout(r,ms));
-    const limitado = d=>/429|too many|demasiad/i.test(String(d._error||d.error||d.message||''));
+    const limitado = d=>/429|too many|demasiad|no se pudo conectar|failed to fetch|timeout|52\d|50[234]/i.test(String(d._error||d.error||d.message||''));
     let d;
     for(let intento=1; intento<=4; intento++){
       d = await workerFetch(path, t.tipo==='LICENCIA' ? {dni:t.id} : {placa:t.id});
       if(!limitado(d) || API_MASIVA.detener || intento===4) break;
       for(let seg=25*intento; seg>0 && !API_MASIVA.detener; seg--){   // el MTC pidió esperar: 25, 50, 75 s
-        txt.textContent = `El MTC pidió ir más despacio. Reintentando ${t.tipo} ${t.id} en ${seg} s (intento ${intento} de 4)...`;
+        txt.textContent = `Sin respuesta del Worker/MTC. Reintentando ${t.tipo} ${t.id} en ${seg} s (intento ${intento} de 4)...`;
         await espera(1000);
       }
     }
