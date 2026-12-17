@@ -8205,9 +8205,9 @@ async function actualizarDocsDesdeApis(){
     if(d._error || d.ok===false || d.success===false){
       const msg = d._error || d.error || d.message || 'sin información';
       anotar(t, 'Error: '+msg);
-      erroresSeguidos++;
-      if(d.http===402 || /402|cr[eé]dito|saldo/i.test(msg)) motivoCorte = 'Créditos agotados o servicio no incluido en el plan';
-      else if(erroresSeguidos>=15) motivoCorte = '15 errores seguidos, revisa el Worker o las APIs';
+      if(/token|unauthor|forbidden|401|402|403|cr[eé]dito|saldo|l[ií]mite|429/i.test(msg)) motivoCorte = 'Problema con el token o los créditos: '+msg;
+      else if(/no (se )?(encontr|existe|hay)|not found|404|sin (informaci|registro|dato)/i.test(msg)) erroresSeguidos = 0;   // dato que la API no tiene: no es falla del servicio
+      else if(++erroresSeguidos>=15) motivoCorte = '15 fallas seguidas del servicio, revisa el Worker o las APIs';
       return;
     }
     erroresSeguidos = 0;
